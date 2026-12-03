@@ -1,3 +1,6 @@
+import { modelTicket } from './auth';
+import type { DeviceCaps } from './swarm/models';
+
 export interface AsrState {
   phase: 'idle' | 'loading' | 'ready' | 'error';
   model?: string;
@@ -8,6 +11,7 @@ export interface AsrState {
 }
 
 export interface AsrSettings {
+  /** Modell oder 'auto' (passend zum Gerät, siehe pickAsrModel). */
   model: string;
   device: 'auto' | 'webgpu' | 'wasm';
   language: string;
@@ -22,12 +26,31 @@ export function loadAsrSettings(models: string[]): AsrSettings {
   } catch {
     /* Standardwerte */
   }
-  const fallback = models.find((m) => m.endsWith('whisper-base')) ?? models[0] ?? '';
   return {
-    model: s.model && models.includes(s.model) ? s.model : fallback,
+    model: s.model && models.includes(s.model) ? s.model : 'auto',
     device: s.device ?? 'auto',
     language: s.language ?? 'de',
   };
+}
+
+/** Braucht WebGPU mit fp16 – auf WASM viel zu langsam. */
+export const gpuOnly = (model: string) => /whisper-large/.test(model);
+
+/**
+ * Bestes Whisper-Modell für dieses Gerät:
+ * - Rechner mit WebGPU (fp16) und ≥ 8 GB: large-v3-turbo (deutlich genauer)
+ * - sonstige Rechner (WebGPU oder ≥ 8 Kerne): small
+ * - Tablets/Handys und schwache Rechner: base
+ * Was der Server nicht anbietet, wird übersprungen.
+ */
+export function pickAsrModel(models: string[], c: DeviceCaps, device: AsrSettings['device'] = 'auto'): string {
+  const has = (name: string) => models.find((m) => m.split('/').pop() === name);
+  const gpu = device !== 'wasm' && c.webgpu;
+  const large = has('whisper-large-v3-turbo');
+  if (large && gpu && c.f16 && !c.mobile && (c.memGB ?? 8) >= 8) return large;
+  const small = has('whisper-small');
+  if (small && !c.mobile && (gpu || c.cores >= 8)) return small;
+  return has('whisper-base') ?? models.filter((m) => !gpuOnly(m))[0] ?? models[0] ?? '';
 }
 
 export function saveAsrSettings(s: AsrSettings) {
@@ -67,7 +90,11 @@ class Transcriber {
     w.onmessage = (e: MessageEvent) => this.onMessage(e.data as Record<string, unknown>);
     w.onerror = (e) => this.set({ phase: 'error', message: e.message || 'Fehler im Spracherkennungs-Worker' });
     this.set({ phase: 'loading', model: s.model, device: undefined, progress: 0, message: undefined, queue: 0 });
-    w.postMessage({ type: 'load', model: s.model, device: s.device, language: s.language });
+    // Modelle gibt es nur für angemeldete Geräte (Download-Ticket als Cookie).
+    modelTicket().then(
+      () => this.worker === w && w.postMessage({ type: 'load', model: s.model, device: s.device, language: s.language }),
+      (e: Error) => this.worker === w && this.set({ phase: 'error', message: e.message }),
+    );
   }
 
   private onMessage(m: Record<string, unknown>) {

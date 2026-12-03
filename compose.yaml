@@ -14,9 +14,16 @@ services:
       OHRWURM_TLS_CERT: /certs/ohrwurm.crt
       OHRWURM_TLS_KEY: /certs/ohrwurm.key
       OHRWURM_MODELS_DIR: /models
+      # Schwarm-KI: Textmodelle direkt von Hugging Face, über den Relay (Puffer) oder lokal
+      # Schwarm-KI (Textmodelle im Browser) – noch experimentell, daher standardmäßig aus
+      OHRWURM_SWARM: ${OHRWURM_SWARM:-off}
+      OHRWURM_LLM_SOURCES: ${OHRWURM_LLM_SOURCES:-hf relay local}
+      OHRWURM_HF_CACHE_MAX: ${OHRWURM_HF_CACHE_MAX:-20GB}
+      OHRWURM_HF_CACHE_MIN_FREE: ${OHRWURM_HF_CACHE_MIN_FREE:-500MB}
     volumes:
       - ./models:/models:ro
       - ./certs:/certs:ro
+      - hf-cache:/cache
 
   # Test-IdP für die Entwicklung (make run-oidc)
   dex:
@@ -27,3 +34,6 @@ services:
       - "5556:5556"
     volumes:
       - ./dev/dex/config.yaml:/etc/dex/config.yaml:ro
+
+volumes:
+  hf-cache:

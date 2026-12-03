@@ -364,3 +364,14 @@ body.worm-open { overflow: hidden; }
 .worm-overlay.found h2 { color: var(--brand-deep); }
 .worm-close { position: absolute; top: 12px; right: 16px; }
 @media (prefers-reduced-motion: reduce) { .worm-apple, .worm-overlay.found .worm-apple { animation: none; } }
+
+/* ───────────── Schwarm-KI ───────────── */
+.suggestion { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; padding: 4px 8px; border-radius: var(--radius-sm); background: var(--brand-soft); }
+.suggestion ins { text-decoration: none; color: var(--brand-deep); font-weight: 600; flex: 1 1 200px; }
+.suggestion button { min-height: 28px; padding: 2px 10px; }
+.qbadge { color: var(--flag); letter-spacing: 1px; font-size: 0.8rem; text-transform: none; }
+.swarm-workers { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.swarm-worker { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.swarm-worker .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.swarm-log { margin: 6px 0; padding-left: 18px; }
+.live-summary { border-left: 4px solid var(--brand); }

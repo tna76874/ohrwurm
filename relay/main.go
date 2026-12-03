@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -35,6 +36,45 @@ type Config struct {
 	LLMOrigins  []string
 	ModelsDir   string
 	SessionTTL  time.Duration
+
+	// Textmodelle der Schwarm-KI: woher dürfen die Browser sie laden?
+	//   hf    – direkt von Hugging Face (CSP erlaubt dann HF und dessen CDN)
+	//   relay – über diesen Relay (lädt von HF, gemeinsamer Puffer)
+	//   local – aus OHRWURM_MODELS_DIR
+	// Schwarm-KI (Textmodelle im Browser): standardmäßig aus – die Modelle, die im
+	// Browser laufen, sind für Korrekturen und Zusammenfassungen noch zu schwach.
+	Swarm          bool
+	LLMSources     []string
+	HFBase         string
+	HFModels       []string
+	HFCacheDir     string
+	HFCacheTTL     time.Duration
+	HFCacheMax     int64
+	HFCacheMinFree int64 // so viel bleibt auf der Platte immer frei
+}
+
+// defaultHFModels: Textmodelle, die im Browser laufen (siehe client/src/swarm/catalog.ts).
+const defaultHFModels = "HuggingFaceTB/SmolLM2-360M-Instruct onnx-community/Qwen2.5-0.5B-Instruct onnx-community/Qwen3-0.6B-ONNX " +
+	"onnx-community/gemma-3-1b-it-ONNX onnx-community/Llama-3.2-1B-Instruct-ONNX onnx-community/Qwen2.5-1.5B-Instruct"
+
+// parseBytes versteht „20GB“, „500MB“, „0“ (aus) und reine Bytezahlen.
+func parseBytes(s string) (int64, error) {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	mult := int64(1)
+	for _, u := range []struct {
+		suffix string
+		m      int64
+	}{{"TB", 1 << 40}, {"GB", 1 << 30}, {"MB", 1 << 20}, {"KB", 1 << 10}, {"B", 1}} {
+		if strings.HasSuffix(s, u.suffix) {
+			s, mult = strings.TrimSpace(strings.TrimSuffix(s, u.suffix)), u.m
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("ungültige Größe %q", s)
+	}
+	return int64(f * float64(mult)), nil
 }
 
 func env(k, def string) string {
@@ -61,6 +101,40 @@ func loadConfig() (Config, error) {
 		return c, fmt.Errorf("OHRWURM_SESSION_TTL: %w", err)
 	}
 	c.SessionTTL = ttl
+
+	switch strings.ToLower(env("OHRWURM_SWARM", "off")) {
+	case "on", "true", "1", "yes":
+		c.Swarm = true
+	case "off", "false", "0", "no", "":
+	default:
+		return c, fmt.Errorf("OHRWURM_SWARM: on oder off erwartet")
+	}
+	for _, s := range strings.Fields(env("OHRWURM_LLM_SOURCES", "hf relay local")) {
+		if s != "hf" && s != "relay" && s != "local" {
+			return c, fmt.Errorf("OHRWURM_LLM_SOURCES: unbekannte Quelle %q (erlaubt: hf relay local)", s)
+		}
+		c.LLMSources = append(c.LLMSources, s)
+	}
+	if !c.Swarm {
+		// Ohne Schwarm-KI auch kein Modell-Proxy und keine Hugging-Face-Freigabe in der CSP.
+		c.LLMSources = nil
+	}
+	hfBase, err := parseOrigin(env("OHRWURM_HF_BASE", "https://huggingface.co"))
+	if err != nil {
+		return c, fmt.Errorf("OHRWURM_HF_BASE: %w", err)
+	}
+	c.HFBase = hfBase
+	c.HFModels = strings.Fields(env("OHRWURM_HF_MODELS", defaultHFModels))
+	c.HFCacheDir = env("OHRWURM_HF_CACHE_DIR", "/cache")
+	if c.HFCacheTTL, err = time.ParseDuration(env("OHRWURM_HF_CACHE_TTL", "6h")); err != nil {
+		return c, fmt.Errorf("OHRWURM_HF_CACHE_TTL: %w", err)
+	}
+	if c.HFCacheMax, err = parseBytes(env("OHRWURM_HF_CACHE_MAX", "20GB")); err != nil {
+		return c, fmt.Errorf("OHRWURM_HF_CACHE_MAX: %w", err)
+	}
+	if c.HFCacheMinFree, err = parseBytes(env("OHRWURM_HF_CACHE_MIN_FREE", "500MB")); err != nil {
+		return c, fmt.Errorf("OHRWURM_HF_CACHE_MIN_FREE: %w", err)
+	}
 
 	for _, o := range strings.Fields(env("OHRWURM_LLM_ORIGINS", "http://localhost:11434 http://127.0.0.1:11434 http://localhost:1234 http://127.0.0.1:1234")) {
 		origin, err := parseOrigin(o)
@@ -151,7 +225,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           newRouter(cfg, hub),
+		Handler:           newRouter(cfg, hub, log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -162,11 +236,17 @@ func main() {
 	}()
 
 	log.Info("Ohrwurm-Relay startet", "version", version, "addr", cfg.Addr, "tls", cfg.TLSCert != "", "auth", cfg.AuthMode, "llmOrigins", cfg.LLMOrigins)
-	if m := listModels(cfg.ModelsDir); len(m) == 0 {
+	asr, llm := listModels(cfg.ModelsDir)
+	if len(asr) == 0 {
 		log.Warn("Keine Whisper-Modelle gefunden – die Spracherkennung ist nicht nutzbar", "dir", cfg.ModelsDir,
 			"erwartet", cfg.ModelsDir+"/<org>/<modell>/config.json, z. B. onnx-community/whisper-base")
 	} else {
-		log.Info("Whisper-Modelle gefunden", "models", m)
+		log.Info("Whisper-Modelle gefunden", "models", asr)
+	}
+	if len(llm) == 0 {
+		log.Info("Keine Textmodelle gefunden – die Schwarm-KI ist aus", "erwartet", "z. B. onnx-community/Qwen2.5-0.5B-Instruct")
+	} else {
+		log.Info("Textmodelle für die Schwarm-KI gefunden", "models", llm)
 	}
 	if cfg.TLSCert != "" {
 		err = srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)

@@ -11,7 +11,10 @@ import { merge, paragraphs, sections, speakerOf, toJSON, toMarkdown, type Line }
 import { Mesh } from './mesh';
 import { micPanel, type Spoken } from './micpanel';
 import type { Relay } from './relay';
-import { buildView, memberName, type SessionView } from './state';
+import { buildView, fixKey, liveSummary, memberName, usable, type AiResultView, type SessionView } from './state';
+import { qualityBadge, swarmPanel } from './swarm/panel';
+import { Swarm } from './swarm/swarm';
+import { bestChecks, resultQ } from './swarm/tasks';
 import { deleteSessionData, kv } from './store';
 import type { LlmSettings, MeshSession } from './types';
 import { toPdf } from './pdf';
@@ -63,6 +66,7 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
   const topInput = h('input', { type: 'text', maxlength: 120, placeholder: 'Nächster Tagesordnungspunkt …' });
   const transcriptEl = h('div', { class: 'transcript' });
   const summariesEl = h('div');
+  const swarmSummaryEl = h('div');
   const llmUrl = h('input', { type: 'url', value: llm.url, placeholder: 'z. B. http://localhost:1234 (LM Studio) oder http://localhost:11434 (Ollama)' });
   const llmModel = h('input', { type: 'text', value: llm.model, placeholder: 'z. B. qwen3:14b', list: 'llm-models' });
   const llmModels = h('datalist', { id: 'llm-models' });
@@ -82,6 +86,28 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
 
   const panel = micPanel({ now: () => relay.now(), onSpoken: (s) => void addSpoken(s) });
   cleanups.push(() => panel.dispose());
+
+  // Schwarm-KI: verteilt Prüfen und Zusammenfassen auf alle mitrechnenden Geräte.
+  // Nur wenn der Server sie freigibt (OHRWURM_SWARM=on) – sonst kein Panel, kein
+  // Modell-Download, keine Vorschläge und keine Live-Zusammenfassung.
+  const swarmOn = appConfig().swarm === true;
+  let swarmRenderQueued = false;
+  const swarm = new Swarm({
+    mesh: () => mesh,
+    view: () => view,
+    now: () => relay.now(),
+    recording: () => panel.recording(),
+    onChange: () => {
+      if (swarmRenderQueued) return;
+      swarmRenderQueued = true;
+      requestAnimationFrame(() => {
+        swarmRenderQueued = false;
+        swarmUi?.render();
+      });
+    },
+  });
+  const swarmUi = swarmOn ? swarmPanel({ swarm, mesh: () => mesh, view: () => view }) : null;
+  cleanups.push(() => swarm.dispose());
 
   const map = roomMap({
     now: () => relay.now(),
@@ -305,6 +331,10 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
     }
     if (l.dupOf) metaBits.push(h('span', { class: 'meta' }, 'Doppelung (anderes Gerät hat denselben Satz)'));
     if (l.hidden) metaBits.push(h('span', { class: 'meta' }, `ausgeblendet von ${memberName(v, l.hiddenBy ?? '')}`));
+    const check = checks.get(l.id);
+    const fix = check?.body.fixes?.find((f) => f.seg === l.id);
+    const suggestion = fix && fix.before === l.text && !v.ai.dismissed.has(fixKey(l.id, fix.text)) ? fix : undefined;
+    if (check && !suggestion && usable(check)) metaBits.push(h('span', { class: 'meta', title: `Geprüft von ${memberName(v, check.by)} mit ${check.body.model} (Qualität ${resultQ(check)})` }, '✓ KI-geprüft'));
 
     fill(
       who,
@@ -315,7 +345,21 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
         h('span', { class: 'who-name' }, sp),
       ),
     );
-    fill(body, h('span', { class: 'text', title: 'Doppelklick zum Bearbeiten', ondblclick: () => editText(l, body) }, l.text), metaBits.length ? h('div', { class: 'metas' }, metaBits) : null);
+    fill(
+      body,
+      h('span', { class: 'text', title: 'Doppelklick zum Bearbeiten', ondblclick: () => editText(l, body) }, l.text),
+      suggestion && check
+        ? h(
+            'div',
+            { class: 'suggestion' },
+            h('span', { class: 'small muted' }, '🪄 Vorschlag ', qualityBadge(resultQ(check), check.body.model), ': '),
+            h('ins', null, suggestion.text),
+            h('button', { class: 'small primary', title: 'Korrektur übernehmen (für alle)', onclick: () => void mesh!.create({ type: 'edit', seg: l.id, text: suggestion.text, via: 'llm' }) }, '✔'),
+            h('button', { class: 'small', title: 'Vorschlag verwerfen (für alle)', onclick: () => void mesh!.create({ type: 'aifix', seg: l.id, text: suggestion.text, ok: false }) }, '✕'),
+          )
+        : null,
+      metaBits.length ? h('div', { class: 'metas' }, metaBits) : null,
+    );
 
     return h(
       'div',
@@ -334,8 +378,12 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
     );
   }
 
+  /** Hochwertigstes Prüfergebnis je Zeile (Schwarm-KI). */
+  let checks = new Map<string, AiResultView>();
+
   function renderTranscript() {
     if (!view || !mesh || editing) return;
+    checks = swarmOn ? bestChecks(view) : new Map();
     const nearBottom = transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight < 120;
     let lines = merge(view.segs, showHidden);
     if (onlyFlagged) lines = lines.filter((l) => l.flagged);
@@ -449,6 +497,27 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
   function renderSummaries() {
     if (!view) return;
     const v = view;
+    const all = swarmOn ? liveSummary(v) : undefined;
+    const secs = [...v.ai.results.values()].filter((r) => r.body.kind === 'section' && usable(r)).sort((a, b) => a.at - b.at);
+    const weak = swarmOn && !all && [...v.ai.results.values()].some((r) => r.body.kind !== 'check' && r.body.text);
+    const stale = swarm.tasks.some((t) => t.kind !== 'check' && t.ready && !t.done);
+    fill(
+      swarmSummaryEl,
+      all?.body.text
+        ? h(
+            'div',
+            { class: 'result live-summary' },
+            h('h4', null, '🧠 Live-Zusammenfassung ', qualityBadge(resultQ(all), all.body.model)),
+            h('p', { class: 'small muted' }, `Stand ${fmtTime(all.at)} · ${memberName(v, all.by)} · ${all.body.model.split('/').pop()}${stale ? ' · wird gerade aktualisiert …' : ''}`),
+            h('pre', { class: 'summary' }, all.body.text),
+            secs.length
+              ? h('details', null, h('summary', { class: 'small' }, `Je Tagesordnungspunkt (${secs.length})`), secs.map((r) => h('div', null, h('p', { class: 'small muted' }, r.body.task.startsWith('s:_') ? 'Vor dem ersten TOP' : (v.agenda.find((a) => `s:${a.id}` === r.body.task)?.title ?? '')), h('pre', { class: 'summary' }, r.body.text ?? ''))))
+              : null,
+          )
+        : weak
+          ? h('p', { class: 'small muted' }, '🧠 Die bisherigen Zusammenfassungs-Versuche waren unbrauchbar (zu kleines Modell) und werden nicht angezeigt. Ein Gerät mit stärkerem Modell bessert sie nach.')
+          : null,
+    );
     fill(
       summariesEl,
       v.summaries.length
@@ -498,6 +567,7 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
     renderMembers();
     renderTranscript();
     renderSummaries();
+    swarmUi?.render();
     map.update(v);
   }
 
@@ -544,6 +614,7 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
     cleanups.push(mesh.onChange(render));
     cleanups.push(() => mesh?.stop());
     await mesh.start();
+    if (swarmOn) swarm.attach(mesh);
     const newTitle = sessionStorage.getItem(`ohrwurm.newtitle.${sid}`);
     if (newTitle) {
       sessionStorage.removeItem(`ohrwurm.newtitle.${sid}`);
@@ -620,7 +691,8 @@ export function sessionView(app: HTMLElement, relay: Relay, sid: string, keyFrom
               h('div', { class: 'chips' }, toggle('Doppelungen', (v) => (showDups = v)), toggle('Ausgeblendete', (v) => (showHidden = v)), toggle('Nur markierte ⚑', (v) => (onlyFlagged = v))),
               transcriptEl,
             ),
-            h('section', { class: 'card' }, h('h3', null, '📌 Zusammenfassungen'), summariesEl),
+            h('section', { class: 'card' }, h('h3', null, '📌 Zusammenfassungen'), swarmSummaryEl, summariesEl),
+            swarmUi?.el ?? null,
             h(
               'details',
               { class: 'card fold assistant' },

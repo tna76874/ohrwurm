@@ -1,5 +1,6 @@
 // Gesprächsbutton + Spracherkennungs-Einstellungen, gemeinsam für Host und Teilnehmer.
-import { cleanText, loadAsrSettings, saveAsrSettings, transcriber, type AsrSettings } from './asr';
+import { cleanText, gpuOnly, loadAsrSettings, pickAsrModel, saveAsrSettings, transcriber, type AsrSettings } from './asr';
+import { detectCaps, type DeviceCaps } from './swarm/models';
 import { Mic } from './audio';
 import { appConfig } from './auth';
 import { fill, h } from './ui';
@@ -16,6 +17,8 @@ export interface MicPanel {
   /** null = erlaubt, sonst Grund für die Sperre (Mikrofon wird gestoppt). */
   setBlocked(reason: string | null): void;
   asrLabel(): string;
+  /** Mikrofon an (dann rechnet die Schwarm-KI auf diesem Gerät nur nebenbei). */
+  recording(): boolean;
   dispose(): void;
 }
 
@@ -24,6 +27,10 @@ type Mode = 'toggle' | 'hold';
 export function micPanel(opts: { now: () => number; onSpoken: (s: Spoken) => void }): MicPanel {
   const models = appConfig().models;
   const settings: AsrSettings = loadAsrSettings(models);
+  let caps: DeviceCaps | null = null;
+  /** Tatsächlich geladenes Modell: von Hand gewählt oder passend zum Gerät. */
+  const resolved = (): AsrSettings => ({ ...settings, model: settings.model !== 'auto' ? settings.model : caps ? pickAsrModel(models, caps, settings.device) : '' });
+  const label = (m: string) => (m.split('/').pop() ?? m) + (gpuOnly(m) ? ' (nur mit Grafikkarte)' : '');
   let mode: Mode = (localStorage.getItem('ohrwurm.micmode') as Mode) || 'toggle';
   let blocked: string | null = null;
   let stopAfterStart = false;
@@ -38,8 +45,14 @@ export function micPanel(opts: { now: () => number; onSpoken: (s: Spoken) => voi
   const modelSel = h(
     'select',
     { onchange: () => apply({ model: modelSel.value }) },
-    models.map((m) => h('option', { value: m, selected: m === settings.model }, m.split('/').pop())),
   );
+  const fillModels = () =>
+    fill(
+      modelSel,
+      h('option', { value: 'auto', selected: settings.model === 'auto' }, `automatisch${caps ? ` (${label(pickAsrModel(models, caps, settings.device))})` : ''}`),
+      models.map((m) => h('option', { value: m, selected: m === settings.model }, label(m))),
+    );
+  fillModels();
   const devSel = h(
     'select',
     { onchange: () => apply({ device: devSel.value as AsrSettings['device'] }) },
@@ -75,7 +88,8 @@ export function micPanel(opts: { now: () => number; onSpoken: (s: Spoken) => voi
   function apply(p: Partial<AsrSettings>) {
     Object.assign(settings, p);
     saveAsrSettings(settings);
-    transcriber.load(settings);
+    fillModels();
+    transcriber.load(resolved());
   }
 
   async function start() {
@@ -179,7 +193,12 @@ export function micPanel(opts: { now: () => number; onSpoken: (s: Spoken) => voi
     );
   }
 
-  transcriber.load(settings);
+  // Erst Gerät erkennen, dann das passende Modell laden.
+  void detectCaps().then((c) => {
+    caps = c;
+    fillModels();
+    transcriber.load(resolved());
+  });
   render();
 
   const el = h(
@@ -204,6 +223,7 @@ export function micPanel(opts: { now: () => number; onSpoken: (s: Spoken) => voi
       if (reason) stop('blocked');
       render();
     },
+    recording: () => mic.state !== 'off',
     asrLabel: () => `${(transcriber.state.model ?? '').split('/').pop()}/${transcriber.state.device ?? '?'}`,
     dispose() {
       void mic.stop('dispose');

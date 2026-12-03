@@ -6,6 +6,7 @@
 - **Kein Ton verlässt das Gerät.** Whisper läuft im Browser (WebGPU oder WASM), geteilt wird nur der erkannte Text.
 - **Client-Client-Mesh statt Host.** Jedes Gerät hält eine vollständige Kopie des Protokolls und gleicht sie mit allen anderen ab. Fällt ein Gerät aus, auch das, das die Sitzung gestartet hat, läuft alles weiter.
 - **Schwarmintelligenz.** Alle können Text korrigieren, Beiträge einer anderen Person zuordnen, Stellen ⚑ markieren, ausblenden und Tagesordnungspunkte setzen. Jede Änderung ist signiert und nachvollziehbar.
+- **Schwarm-KI.** Ein kleines Sprachmodell läuft direkt im Browser, wie Whisper. Alle Geräte, die mitrechnen (z. B. die Tablets im Raum, auch solche, die gerade nicht aufnehmen), prüfen das Protokoll gemeinsam auf Erkennungsfehler und fassen es schrittweise zusammen. Die Arbeit verteilt sich nach Auslastung. Ist ein stärkeres Modell im Netz, bessert es schwächere Ergebnisse nach.
 - **Eigener KI-Helfer.** Jede:r kann ein lokales LLM oder einen Firmen-Endpunkt (OpenAI-kompatibel) auf das Protokoll ansetzen, um es zusammenzufassen oder Korrekturen vorschlagen zu lassen. Die Ergebnisse bleiben privat, bis man sie teilt.
 - **Raumplan per „Wo bin ich?“.** Die Geräte messen sich per fast unhörbarem Ton gegenseitig ein. Danach ordnet ein Klick auf die Person einen Beitrag zu.
 - **PDF auf Knopfdruck.** Das Protokoll wird direkt im Browser als PDF erzeugt (jsPDF), zusätzlich gibt es Markdown und das signierte Rohdaten-JSON.
@@ -52,6 +53,91 @@ So erfährt man in großen Runden, wer wo sitzt, ohne QR-Codes auf den Tischen:
 Auf der Karte lassen sich Plätze von allen verschieben, drehen und spiegeln. Wer nicht gemessen wurde, platziert sich von Hand. 📍 an einem Beitrag und ein Tipp auf die Person ordnen den Beitrag zu.
 
 **Grenzen:** Hohe Frequenzen aus Handy-Lautsprechern reichen typischerweise nur 5–8 m weit. Für die Gesamtkarte braucht es deshalb viele Geräte im Raum. Verdeckte Handys (Tasche, hinter dem Laptop) liefern nichts. Auf iOS muss oft noch einmal „Mitmachen“ getippt werden. Die Simulation in `client/src/locate/sim.test.ts` erreicht ca. 2 cm Abstandsfehler. Wie gut es mit echter Hardware klappt, zeigt erst ein Test im Raum.
+
+## Spracherkennung: Modell passend zum Gerät
+
+Whisper läuft auf jedem Gerät im Browser. Unter „Erkennungsmodell“ steht standardmäßig **automatisch**. Es wird das genaueste Modell gewählt, das der Server anbietet und das Gerät flüssig schafft:
+
+| Gerät | Modell | Genauigkeit |
+|---|---|---|
+| Rechner mit WebGPU (fp16) und ≥ 8 GB | `whisper-large-v3-turbo` (≈ 1,6 GB, nur wenn auf dem Server) | Encoder und Decoder fp16 |
+| sonstige Rechner (WebGPU oder ≥ 8 Kerne) | `whisper-small` | WebGPU: Encoder fp32, Decoder fp16 (ohne fp16-GPU 4 Bit). WASM: 8 Bit |
+| Tablets, Handys, schwache Rechner | `whisper-base` | wie oben |
+
+Mit WebGPU rechnet der Decoder in fp16 statt wie früher mit 4 Bit. Das ist genauer, und 8 Bit wäre auf WebGPU großteils auf die CPU ausgewichen. Fehlt die fp16-Datei auf dem Server (ältere Installation), lädt das Gerät automatisch die 4-Bit-Variante. large-v3-turbo laden: `make models MODELS="onnx-community/whisper-large-v3-turbo"`, im Deploy über `WHISPER_MODELS`.
+
+## Schwarm-KI: alle Geräte rechnen mit
+
+> **Experimentell, standardmäßig aus.** Einschalten mit `OHRWURM_SWARM=on`. Ist sie aus, zeigt der Client weder Panel noch Vorschläge oder Live-Zusammenfassung. Der Relay bietet dann auch keinen Modell-Proxy (`/hf/`) an, und die CSP gibt Hugging Face nicht frei.
+>
+> **Grund:** Messungen mit echten Transkripten. Modelle, die im Browser laufen (bis 1,5 Mrd. Parameter), korrigieren Hörfehler meist falsch. Unter 1 Mrd. erfinden sie beim Zusammenfassen Fakten. Deshalb übernehmen Geräte Prüfaufgaben erst ab 1,5 Mrd. und Zusammenfassungen ab 1 Mrd. Parametern (`MIN_Q` in `client/src/swarm/tasks.ts`). Unbrauchbare Ergebnisse werden nicht angezeigt.
+
+Wer unter „🧠 Schwarm-KI“ auf **„Dieses Gerät rechnet mit“** tippt, lädt einmalig ein Textmodell (je nach Gerät 0,3–1,6 GB, danach im Browser-Cache). Ab dann arbeitet das Gerät im Hintergrund mit. Es läuft alles im Browser über transformers.js: WebGPU mit q4f16-Gewichten, sonst WASM mit q8/int8. Wie bei Whisper verlässt kein Text das Gerät, nur die Ergebnisse gehen als signierte Ops ins gemeinsame Protokoll.
+
+**Welche Aufgaben es gibt.** Alle Geräte leiten sie deterministisch aus demselben Protokoll ab. Es gibt keinen Koordinator.
+
+| Stufe | Wann | Ergebnis |
+|---|---|---|
+| Prüfen | je Minute, höchstens 12 Zeilen, sobald das Zeitfenster zu ist | Korrekturvorschläge für offensichtliche Erkennungsfehler direkt an der Zeile (✔ übernehmen / ✕ verwerfen, für alle) |
+| Notizen | je 5 Minuten und Tagesordnungspunkt, sobald dessen Zeilen geprüft sind | Stichpunkte |
+| TOP-Zusammenfassung | sobald neue Notizen da sind, auch während der TOP läuft | Stichpunkte je TOP |
+| Gesamtzusammenfassung | wenn sonst nichts offen ist | „Live-Zusammenfassung“ oben bei den Zusammenfassungen, auch in PDF und Markdown |
+
+Jede Aufgabe hat eine Version (Hash der Eingaben). Wird Text korrigiert, entstehen neue Notizen und Zusammenfassungen, alles andere bleibt. Zeilen, die ein Mensch korrigiert hat, gelten als geprüft. Kleine Modelle formulieren gern um. Deshalb übernimmt Ohrwurm nur Änderungen mit kleiner Editierdistanz, alles andere wird verworfen. Mit „Korrekturen automatisch übernehmen“ (gilt für alle) werden Vorschläge direkt eingetragen, sichtbar als 🪄 mit Historie.
+
+**Wie verteilt wird.**
+- Jedes mitrechnende Gerät meldet sich alle 5 s flüchtig (Heartbeat, nicht im Log) mit Modell, Modellstärke, gemessenem Tempo (Tokens/s) und ob es gerade aufnimmt.
+- Alle berechnen daraus denselben Plan: Die wichtigste offene Aufgabe geht an das leistungsfähigste freie Gerät, die nächste an das zweitbeste usw. Geräte, die aufnehmen, zählen nur mit 35 % ihrer Leistung, denn die Spracherkennung hat Vorrang.
+- Wer rechnet, meldet einen Claim. Greifen zwei Geräte dieselbe Aufgabe, gewinnt der frühere Claim, und der andere bricht ab.
+- Bleibt eine Aufgabe 20 s liegen, weil ein Gerät weg ist oder eine abweichende Sicht hat, darf jedes freie Gerät sie übernehmen.
+
+**Woher die Modelle kommen** (`OHRWURM_LLM_SOURCES`, die erste Quelle ist der Standard; je Gerät unter „⚙️ Modell“ umstellbar):
+
+| Quelle | Weg | Wann sinnvoll |
+|---|---|---|
+| `hf` (Standard) | Browser lädt direkt von Hugging Face. Die CSP erlaubt dafür nur `huggingface.co` und dessen CDN. | Geräte haben Internet, auf dem Host ist wenig Platz |
+| `relay` | Browser lädt über den Relay unter `/hf/…`, der Relay holt die Datei von Hugging Face | Geräte ohne eigenen Internetzugang oder viele Geräte gleichzeitig |
+| `local` | Browser lädt aus `./models` (`make models MODELS="onnx-community/Qwen2.5-0.5B-Instruct"`) | ganz ohne Internet |
+
+Scheitert das direkte Laden von Hugging Face, lädt das Gerät automatisch über den Relay weiter, sofern `relay` erlaubt ist. Gründe können eine Firewall oder eine Bot-Prüfung von Hugging Face sein, wie sie z. B. Headless-Browser bekommen.
+
+**Download über den Relay.**
+- **Gemeinsamer Puffer:** Laden mehrere Geräte im selben Zeitfenster dieselbe Datei, holt der Relay sie nur **einmal**. Alle lesen gleichzeitig aus der wachsenden Pufferdatei mit, auch wer erst mitten im Download dazukommt.
+- **Aufbewahrung:** Fertige Dateien bleiben `OHRWURM_HF_CACHE_TTL` (6 h) ab der letzten Nutzung liegen. Der Puffer wächst höchstens auf `OHRWURM_HF_CACHE_MAX` (20 GB).
+- **Platz auf dem Host:** Es bleiben **immer mindestens `OHRWURM_HF_CACHE_MIN_FREE` (500 MB) frei**. Wird es knapp, löscht der Relay die am längsten ungenutzten Modelle. Reicht es dann immer noch nicht, wird die Datei ohne Puffer nur durchgereicht. Während des Downloads misst der Relay laufend nach.
+- **Ablageort:** `OHRWURM_HF_CACHE_DIR` (Standard `/cache`, im Compose als Volume `hf-cache`).
+- **Freigegebene Modelle:** nur die aus `OHRWURM_HF_MODELS` (Standard: der Katalog unten). Es werden nur Modell- und Tokenizer-Dateien vom Zweig `main` geholt.
+
+**Kein offener Proxy.** `/hf/…` und auch `/models/…` (Whisper) liefern nur an angemeldete Geräte. Der Client tauscht sein ID-Token, das der Relay auch beim WebSocket-Login prüft, per `POST /api/ticket` gegen ein HMAC-signiertes Download-Ticket:
+- Gültigkeit 24 h.
+- Abgelegt als `HttpOnly`-, `Secure`- und `SameSite=Strict`-Cookie, das die Web Worker automatisch mitschicken.
+- Ohne Ticket gibt es `401`.
+- Der Schlüssel entsteht bei jedem Relay-Start neu.
+
+**Katalog und Wahl je Gerät.** Automatisch gewählt wird das größte Modell, das zum Gerät passt. Bei gleicher Größe gewinnt der kleinere Download:
+
+| Modell | Parameter | WebGPU (q4f16) | WASM | Stärke | automatisch für |
+|---|---|---|---|---|---|
+| SmolLM2‑360M‑Instruct | 0,36 Mrd. | 273 MB | 365 MB (q8) | 4 | – (Deutsch mäßig, nur von Hand) |
+| Qwen2.5‑0.5B‑Instruct | 0,5 Mrd. | 483 MB | 512 MB (q8) | 5 | – |
+| Qwen3‑0.6B (Denkmodus aus) | 0,6 Mrd. | 570 MB | 618 MB (q8) | 6 | Tablets/Handys ohne WebGPU |
+| gemma‑3‑1b‑it | 1 Mrd. | 763 MB | 1,0 GB (int8) | 10 | Tablets mit WebGPU, Rechner ohne WebGPU (≥ 8 Kerne/8 GB) |
+| Llama‑3.2‑1B‑Instruct | 1 Mrd. | 1,09 GB | 1,24 GB (q8) | 10 | – |
+| Qwen2.5‑1.5B‑Instruct | 1,5 Mrd. | 1,22 GB | 1,58 GB (q8) | 15 | Rechner mit WebGPU (fp16) und ≥ 8 GB |
+
+Unter „⚙️ Modell für dieses Gerät“ lassen sich Quelle, Modell und WebGPU/WASM von Hand wählen. Zu große Modelle sind dort markiert.
+
+**Qualität und Nachbessern.** Jedes Ergebnis trägt eine geschätzte Qualität:
+- **Modellstärke:** 10 je Mrd. Parameter.
+- **Plausibilität der Antwort:** Hat das Modell alle Zeilen im Format zurückgegeben? Hat die Zusammenfassung Stichpunkte und Überschriften?
+- **Anzeige:** als ★.
+
+Nachbessern darf nur ein **echt stärkeres** Modell, dessen Stärke mindestens das 1,5-Fache der geschätzten Qualität des vorhandenen Ergebnisses beträgt. Ein gleich starkes Modell wiederholt also nie seine eigenen schwachen Antworten. Eine schwache Antwort von Qwen2.5‑0.5B (Format verfehlt) bessert schon Qwen3‑0.6B nach, eine gute erst ein Modell mit 1 Mrd. Parametern. Nachbessern hat die niedrigste Priorität. Pro Zeile gilt immer das hochwertigste Prüfergebnis. Gegen Wiederholungsschleifen kleiner Modelle helfen beim Zusammenfassen eine Wiederholungsstrafe, das Entfernen doppelter Sätze und eine niedrigere Qualitätsschätzung, damit ein stärkeres Modell nachbessert.
+
+**Grenzen.**
+- Modelle mit 0,5 Mrd. Parametern finden Tippfehler und offensichtliche Hörfehler, verstehen aber wenig Kontext.
+- Zusammenfassungen kleiner Modelle sind Rohfassungen.
+- Auf iPads braucht ein Tab mit Whisper und Textmodell zusammen viel Speicher. Tablets, die nicht aufnehmen, sind deshalb ideale Rechenknechte.
 
 ## Schnellstart
 
@@ -107,11 +193,12 @@ make run-lan && make e2e-lan   # dasselbe inkl. Dex-Login; Screenshots und PDF l
 | `make image` | Laufzeit-Image `ohrwurm:dev` (scratch, statisches Binary mit eingebettetem Client) |
 | `make build` | `check` und `image` |
 | `make dist` | Statisches Binary nach `dist/ohrwurm-relay` |
-| `make models` | Modelle laden (`MODELS="onnx-community/whisper-small …"`) |
+| `make models` | Modelle laden: Whisper und Textmodell für die Schwarm-KI (`MODELS="onnx-community/whisper-small …"`) |
 | `make certs` | Dev-Zertifikat (`SAN=…`) |
 | `make run` / `run-oidc` / `stop` / `logs` | Betrieb über `compose.yaml` |
 | `make run-lan` / `stop-lan` / `logs-lan` | LAN-Test mit Dex und Caddy (`compose.lan.yaml`) |
 | `make e2e` / `e2e-lan` | Browser-Test mit drei Geräten (lokal bzw. im LAN mit Dex) |
+| `make e2e-swarm` | Browser-Test der Schwarm-KI: drei Geräte, Textmodell im Browser, Verteilung der Aufgaben |
 | `make docs` | Screenshots und Beispiel-PDF aus dem letzten E2E-Lauf nach `docs/` übernehmen |
 
 Die Pipeline ist komplett im [Dockerfile](Dockerfile) definiert: `client-deps → client-check/client-build → relay-deps → relay-test/relay-build → runtime`.
@@ -138,7 +225,15 @@ Das Ergebnis ist **ein einziges statisches Binary**: Der gebaute Client wird per
 | `OHRWURM_OIDC_CLIENT_ID` | – | öffentlicher Client mit PKCE, Redirect-URI `https://<host>/` |
 | `OHRWURM_OIDC_SCOPES` | `openid profile email` | bei Dex `offline_access` ergänzen, damit Refresh-Tokens ausgegeben werden |
 | `OHRWURM_LLM_ORIGINS` | Ollama (`:11434`) und LM Studio (`:1234`) auf `localhost`/`127.0.0.1` | Origins, die der Browser für KI-Aufrufe nutzen darf. Wird als CSP `connect-src` erzwungen. Mit `make run-lan OHRWURM_LLM_ORIGINS="…"` überschreibbar |
-| `OHRWURM_MODELS_DIR` | `/models` | Verzeichnis mit `<org>/<modell>/…` |
+| `OHRWURM_MODELS_DIR` | `/models` | Verzeichnis mit `<org>/<modell>/…` (nur für angemeldete Geräte erreichbar) |
+| `OHRWURM_SWARM` | `off` | Schwarm-KI (Textmodelle im Browser) einschalten: `on`. Experimentell |
+| `OHRWURM_LLM_SOURCES` | `hf relay local` | Woher die Browser Textmodelle der Schwarm-KI laden dürfen, die erste Quelle ist der Standard |
+| `OHRWURM_HF_BASE` | `https://huggingface.co` | Hugging Face oder ein Spiegel |
+| `OHRWURM_HF_MODELS` | Katalog (6 Modelle) | Freigegebene Repos für `hf`/`relay` |
+| `OHRWURM_HF_CACHE_DIR` | `/cache` | Gemeinsamer Download-Puffer des Relays |
+| `OHRWURM_HF_CACHE_TTL` | `6h` | So lange bleibt eine Datei nach der letzten Nutzung im Puffer |
+| `OHRWURM_HF_CACHE_MAX` | `20GB` | Höchstgröße des Puffers |
+| `OHRWURM_HF_CACHE_MIN_FREE` | `500MB` | So viel bleibt auf der Platte immer frei. Notfalls wird der Puffer kleiner oder es wird nur durchgereicht |
 | `OHRWURM_SESSION_TTL` | `24h` | Sessions ohne Aktivität werden danach verworfen |
 
 **Authentik (Produktion):** Lege einen OAuth2/OpenID-Provider mit dem Client-Typ *public* an, Redirect-URI `https://<host>/`. Dann setzt du:
@@ -207,7 +302,7 @@ Inhalte sieht er nicht, und er speichert nichts.
 
 ## Grenzen
 
-- Qualität der Spracherkennung: Whisper base und small sind auf Deutsch brauchbar, aber nicht perfekt. Mit WebGPU ist `small` auf Laptops gut nutzbar, Handys schaffen eher `base`. Die Korrektur durch den Schwarm und die KI gleicht das aus.
+- Qualität der Spracherkennung: Whisper base und small sind auf Deutsch brauchbar, aber nicht perfekt. Deutlich besser ist `whisper-large-v3-turbo`, das aber nur auf Rechnern mit Grafikkarte läuft. Tablets und Handys schaffen `base`. Viel bringt auch ein Mikrofon nah an den Sprechenden.
 - Überlappende Sprache wird nicht getrennt. Bei Tischgeräten wählt man die sprechende Person per Namensfeld oder ordnet sie hinterher zu.
 - Textkorrekturen ersetzen den ganzen Beitrag. Bearbeiten zwei Personen gleichzeitig denselben Beitrag, gewinnt die spätere Änderung, die frühere bleibt in der Historie.
 - Der Gruppenschlüssel wird nicht rotiert. Wer einmal dabei war, kann die Sitzung weiter lesen.

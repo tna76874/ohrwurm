@@ -11,7 +11,12 @@ PLAYWRIGHT_VERSION ?= 1.49.1
 PLAYWRIGHT_IMAGE ?= mcr.microsoft.com/playwright:v$(PLAYWRIGHT_VERSION)-noble
 E2E_BASE ?= https://localhost:8443
 
-# Whisper-Modelle (ONNX, Hugging Face onnx-community)
+# Whisper-Modelle (ONNX, Hugging Face onnx-community), laufen im Browser.
+# Textmodelle der Schwarm-KI laden die Browser standardmäßig direkt von Hugging Face
+# oder über den Relay (OHRWURM_LLM_SOURCES) – lokal nur bei Bedarf ergänzen, z. B.
+# MODELS="onnx-community/whisper-base onnx-community/Qwen2.5-0.5B-Instruct"
+# Für Rechner mit Grafikkarte deutlich genauer (≈ 1,6 GB, nur WebGPU):
+# make models MODELS="onnx-community/whisper-large-v3-turbo"
 MODELS ?= onnx-community/whisper-base onnx-community/whisper-small
 # Hostnamen/IPs für das Dev-Zertifikat, z. B. SAN="DNS:localhost,IP:127.0.0.1,IP:192.168.1.20"
 SAN    ?= DNS:localhost,IP:127.0.0.1
@@ -24,7 +29,7 @@ GID := $(shell id -g)
 BUILD := DOCKER_BUILDKIT=1 $(DOCKER) build --build-arg NODE_IMAGE=$(NODE_IMAGE) --build-arg GO_IMAGE=$(GO_IMAGE)
 
 .DEFAULT_GOAL := help
-.PHONY: help bootstrap lock tidy check test image build dist models certs run run-oidc stop logs clean e2e run-lan stop-lan logs-lan lan-prep lan-certs e2e-lan docs
+.PHONY: help bootstrap lock tidy check test image build dist models certs run run-oidc stop logs clean e2e e2e-swarm run-lan stop-lan logs-lan lan-prep lan-certs e2e-lan docs
 
 help: ## Diese Hilfe
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  \033[1m%-10s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -83,6 +88,10 @@ run-oidc: image certs ## Starten mit Dex als OIDC-Provider → https://localhost
 e2e: e2e/sample.wav ## Browser-Test (Playwright) gegen laufenden Server (make run)
 	$(DOCKER) run --rm --network host --ipc host -v "$(CURDIR)/e2e:/e2e" -e BASE=$(E2E_BASE) $(PLAYWRIGHT_IMAGE) \
 	  sh -c 'mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i --no-audit --no-fund --silent playwright@$(PLAYWRIGHT_VERSION) && cp /e2e/smoke.mjs . && node smoke.mjs; s=$$?; chown -R $(UID):$(GID) /e2e/out; exit $$s'
+
+e2e-swarm: e2e/sample.wav ## Browser-Test der Schwarm-KI gegen laufenden Server (der braucht OHRWURM_SWARM=on)
+	$(DOCKER) run --rm --network host --ipc host -v "$(CURDIR)/e2e:/e2e" -e BASE=$(E2E_BASE) $(PLAYWRIGHT_IMAGE) \
+	  sh -c 'mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i --no-audit --no-fund --silent playwright@$(PLAYWRIGHT_VERSION) && cp /e2e/swarm.mjs . && node swarm.mjs; s=$?; chown -R $(UID):$(GID) /e2e/out; exit $s'
 
 e2e/sample.wav: ## Synthetische deutsche Sprachprobe für den E2E-Test
 	$(DOCKER) run --rm -v "$(CURDIR)/e2e:/e2e" $(TOOL_IMAGE) \

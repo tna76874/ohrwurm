@@ -52,6 +52,7 @@ export class Mesh {
   private chain: Promise<unknown> = Promise.resolve();
   private ingestChain: Promise<unknown> = Promise.resolve();
   private listeners = new Set<() => void>();
+  private ephListeners = new Set<(from: string, ch: string, d: unknown) => void>();
   private changeTimer?: number;
   private intervals: number[] = [];
   private offs: (() => void)[] = [];
@@ -108,6 +109,16 @@ export class Mesh {
   onChange(f: () => void): () => void {
     this.listeners.add(f);
     return () => this.listeners.delete(f);
+  }
+
+  /** Flüchtige Nachrichten (werden nicht gespeichert und nicht nachgeliefert). */
+  onEphemeral(f: (from: string, ch: string, d: unknown) => void): () => void {
+    this.ephListeners.add(f);
+    return () => this.ephListeners.delete(f);
+  }
+
+  ephemeral(ch: string, d: unknown, to = '*') {
+    if (this.joined) void this.send(to, { k: 'eph', ch, d });
   }
 
   private changed() {
@@ -236,6 +247,7 @@ export class Mesh {
           return; // falscher Schlüssel oder manipuliert
         }
         await this.onEnvelope(String(m.from), env);
+        if (env.k === 'eph') return; // ändert das Log nicht – kein Neuzeichnen
         break;
       }
       case 'error':
@@ -266,6 +278,10 @@ export class Mesh {
         break;
       case 'want':
         if (typeof env.a === 'string' && Number.isInteger(env.from)) await this.serve(from, env.a, env.from);
+        break;
+      case 'eph':
+        // Absender ist vom Relay gesetzt; Inhalt ist mit dem Gruppenschlüssel geschützt.
+        if (typeof env.ch === 'string') this.ephListeners.forEach((f) => f(from, env.ch, env.d));
         break;
     }
   }

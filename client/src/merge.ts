@@ -1,8 +1,9 @@
 // Zusammenführen: Hören mehrere Geräte denselben Satz, bleibt die beste Quelle
 // stehen, die anderen werden als Doppelung markiert. Deterministisch – alle
 // Geräte kommen zum selben Ergebnis.
+import { appConfig } from './auth';
 import type { Mesh } from './mesh';
-import { memberName, type AgendaView, type SegView, type SessionView } from './state';
+import { exportSummary, memberName, type AgendaView, type SegView, type SessionView } from './state';
 import { fmtDate, fmtTime } from './ui';
 
 export interface Line extends SegView {
@@ -114,7 +115,7 @@ export function toMarkdown(view: SessionView, sid: string): string {
     out.push(`- ${m.attested?.name ?? m.name}${m.attested ? '' : ' (unbestätigt)'} – ${m.segs} Beiträge, ${m.edits} Korrekturen`);
   }
   out.push('');
-  for (const s of view.summaries.slice(0, 1)) {
+  for (const s of [exportSummary(view, appConfig().swarm === true)].filter((x) => !!x)) {
     out.push(`## Zusammenfassung (KI: ${s.model}, geteilt von ${memberName(view, s.by)})`, '', s.text.trim(), '');
   }
   out.push('## Wortprotokoll', '');

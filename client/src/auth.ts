@@ -9,6 +9,15 @@ export interface AppConfig {
   scopes?: string;
   llmOrigins: string[];
   models: string[];
+  /** Textmodelle für die Schwarm-KI (laufen im Browser). */
+  llmModels?: string[];
+  /** Erlaubte Quellen für Textmodelle (erste = Standard): hf, relay, local. */
+  /** Schwarm-KI (Textmodelle im Browser) – nur wenn serverseitig eingeschaltet (OHRWURM_SWARM=on). */
+  swarm?: boolean;
+  llmSources?: string[];
+  hfBase?: string;
+  /** Freigegebene Hugging-Face-Modelle (für hf und relay). */
+  hfModels?: string[];
 }
 
 let config: AppConfig;
@@ -21,6 +30,26 @@ export async function loadConfig(): Promise<AppConfig> {
 }
 
 export const appConfig = () => config;
+
+let ticketExp = 0;
+let ticketReq: Promise<void> | undefined;
+
+/**
+ * Download-Ticket für Modelle vom eigenen Server (/models/, /hf/): Der Relay
+ * prüft das ID-Token und setzt ein kurzlebiges HttpOnly-Cookie, das die Web
+ * Worker beim Laden automatisch mitschicken. Ohne Anmeldung keine Modelle.
+ */
+export function modelTicket(): Promise<void> {
+  if (ticketExp * 1000 > Date.now() + 3_600_000) return Promise.resolve();
+  ticketReq ??= (async () => {
+    const token = await idToken();
+    if (!token) throw new Error('Bitte zuerst anmelden – Modelle gibt es nur für angemeldete Geräte.');
+    const r = await fetch('/api/ticket', { method: 'POST', headers: { Authorization: `Bearer ${token}` }, credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) throw new Error(`Download-Freigabe verweigert (HTTP ${r.status})`);
+    ticketExp = Number(((await r.json()) as { exp?: number }).exp) || 0;
+  })().finally(() => (ticketReq = undefined));
+  return ticketReq;
+}
 
 interface Discovery {
   issuer: string;

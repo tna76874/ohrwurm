@@ -38,7 +38,8 @@ ARG VERSION=dev
 ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
-      -ldflags="-s -w -X main.version=${VERSION}" -o /out/ohrwurm-relay .
+      -ldflags="-s -w -X main.version=${VERSION}" -o /out/ohrwurm-relay . \
+ && mkdir -p /out/cache
 
 # ---------- Artefakte ----------
 FROM scratch AS export
@@ -47,6 +48,8 @@ COPY --from=relay-build /out/ohrwurm-relay /
 FROM scratch AS runtime
 COPY --from=relay-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=relay-build /out/ohrwurm-relay /ohrwurm-relay
+# Puffer für Modell-Downloads über den Relay (OHRWURM_HF_CACHE_DIR), gern als Volume
+COPY --from=relay-build --chown=65532:65532 /out/cache /cache
 USER 65532:65532
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 CMD ["/ohrwurm-relay", "healthcheck"]

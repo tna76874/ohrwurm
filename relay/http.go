@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // web/ wird beim Docker-Build mit dem gebauten Client befüllt.
@@ -25,9 +27,25 @@ type publicConfig struct {
 	Scopes     string   `json:"scopes,omitempty"`
 	LLMOrigins []string `json:"llmOrigins"`
 	Models     []string `json:"models"`
+	// Textmodelle (ONNX) für die Schwarm-KI, laufen wie Whisper direkt im Browser.
+	LLMModels []string `json:"llmModels"`
+	// Woher die Browser Textmodelle laden dürfen (erste = Standard) und welche.
+	Swarm      bool     `json:"swarm"`
+	LLMSources []string `json:"llmSources"`
+	HFBase     string   `json:"hfBase"`
+	HFModels   []string `json:"hfModels"`
 }
 
-func newRouter(cfg Config, hub *Hub) http.Handler {
+func has(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func newRouter(cfg Config, hub *Hub, log *slog.Logger) http.Handler {
 	web, err := fs.Sub(webFS, "web")
 	if err != nil {
 		panic(err)
@@ -39,7 +57,8 @@ func newRouter(cfg Config, hub *Hub) http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, _ *http.Request) {
-		pc := publicConfig{Auth: cfg.AuthMode, LLMOrigins: cfg.LLMOrigins, Models: listModels(cfg.ModelsDir)}
+		asr, llm := listModels(cfg.ModelsDir)
+		pc := publicConfig{Swarm: cfg.Swarm, Auth: cfg.AuthMode, LLMOrigins: cfg.LLMOrigins, Models: asr, LLMModels: llm, LLMSources: cfg.LLMSources, HFBase: cfg.HFBase, HFModels: cfg.HFModels}
 		if cfg.AuthMode == "oidc" {
 			pc.Issuer, pc.ClientID, pc.Scopes = cfg.Issuer, cfg.ClientID, cfg.Scopes
 		}
@@ -47,17 +66,24 @@ func newRouter(cfg Config, hub *Hub) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(pc)
 	})
-	mux.Handle("GET /models/", http.StripPrefix("/models/", modelsHandler(cfg.ModelsDir)))
+	// Modelle nur für angemeldete Clients (Download-Ticket) – kein offener Download-Proxy.
+	tk := newTickets(hub.verifier, 24*time.Hour, log)
+	mux.HandleFunc("POST /api/ticket", tk.issue)
+	mux.Handle("GET /models/", tk.require(http.StripPrefix("/models/", modelsHandler(cfg.ModelsDir))))
+	if has(cfg.LLMSources, "relay") {
+		mux.Handle("GET /hf/", tk.require(newHFProxy(cfg, log)))
+	}
 	mux.Handle("GET /", spaHandler(web))
 	return securityHeaders(cfg, mux)
 }
 
-// listModels findet Modelle in der Struktur <dir>/<org>/<name>/config.json.
-func listModels(dir string) []string {
-	out := []string{}
+// listModels findet Modelle in der Struktur <dir>/<org>/<name>/config.json und
+// trennt Spracherkennung (model_type "whisper") von Textmodellen.
+func listModels(dir string) (asr, llm []string) {
+	asr, llm = []string{}, []string{}
 	orgs, err := os.ReadDir(dir)
 	if err != nil {
-		return out
+		return
 	}
 	for _, org := range orgs {
 		if !org.IsDir() || strings.HasPrefix(org.Name(), ".") {
@@ -65,16 +91,28 @@ func listModels(dir string) []string {
 		}
 		names, _ := os.ReadDir(filepath.Join(dir, org.Name()))
 		for _, n := range names {
-			if !n.IsDir() {
+			if strings.HasPrefix(n.Name(), ".") {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(dir, org.Name(), n.Name(), "config.json")); err == nil {
-				out = append(out, org.Name()+"/"+n.Name())
+			raw, err := os.ReadFile(filepath.Join(dir, org.Name(), n.Name(), "config.json"))
+			if err != nil {
+				continue
+			}
+			var c struct {
+				ModelType string `json:"model_type"`
+			}
+			_ = json.Unmarshal(raw, &c)
+			id := org.Name() + "/" + n.Name()
+			if c.ModelType == "whisper" || (c.ModelType == "" && strings.Contains(strings.ToLower(n.Name()), "whisper")) {
+				asr = append(asr, id)
+			} else {
+				llm = append(llm, id)
 			}
 		}
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(asr)
+	sort.Strings(llm)
+	return
 }
 
 func modelsHandler(dir string) http.Handler {
@@ -130,6 +168,13 @@ func securityHeaders(cfg Config, next http.Handler) http.Handler {
 			connect = append(connect, idp)
 		}
 		connect = append(connect, cfg.LLMOrigins...)
+		if has(cfg.LLMSources, "hf") {
+			// Modelle direkt von Hugging Face; die Dateien kommen per Redirect von dessen CDN.
+			connect = append(connect, cfg.HFBase)
+			if cfg.HFBase == "https://huggingface.co" {
+				connect = append(connect, "https://*.huggingface.co", "https://*.hf.co")
+			}
+		}
 		csp := strings.Join([]string{
 			"default-src 'self'",
 			"script-src 'self' 'wasm-unsafe-eval'",

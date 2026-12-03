@@ -27,8 +27,15 @@ services:
       OHRWURM_OIDC_SCOPES: openid profile email offline_access
       OHRWURM_LLM_ORIGINS: ${OHRWURM_LLM_ORIGINS:-http://localhost:11434 http://127.0.0.1:11434 http://localhost:1234 http://127.0.0.1:1234}
       OHRWURM_MODELS_DIR: /models
+      # Schwarm-KI: Textmodelle direkt von Hugging Face, sonst über den Relay (Puffer)
+      # Schwarm-KI (Textmodelle im Browser) – noch experimentell, daher standardmäßig aus
+      OHRWURM_SWARM: ${OHRWURM_SWARM:-off}
+      OHRWURM_LLM_SOURCES: ${OHRWURM_LLM_SOURCES:-hf relay local}
+      OHRWURM_HF_CACHE_MAX: ${OHRWURM_HF_CACHE_MAX:-20GB}
+      OHRWURM_HF_CACHE_MIN_FREE: ${OHRWURM_HF_CACHE_MIN_FREE:-500MB}
     volumes:
       - ./models:/models:ro
+      - hf-cache:/cache
 
   dex:
     image: ghcr.io/dexidp/dex:v2.41.1
@@ -36,3 +43,6 @@ services:
     command: ["dex", "serve", "/etc/dex/config.yaml"]
     volumes:
       - ./dev/dex/config.lan.yaml:/etc/dex/config.yaml:ro
+
+volumes:
+  hf-cache:

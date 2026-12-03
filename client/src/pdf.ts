@@ -1,7 +1,8 @@
 // PDF-Export komplett im Browser (jsPDF, wird erst beim ersten Export geladen).
+import { appConfig } from './auth';
 import { LOGO_SVG } from './logo';
 import { merge, paragraphs, sections, speakerOf } from './merge';
-import { memberName, type SessionView } from './state';
+import { exportSummary, memberName, type SessionView } from './state';
 import { fmtDate, fmtTime } from './ui';
 
 type RGB = [number, number, number];
@@ -130,7 +131,7 @@ export async function toPdf(view: SessionView, sid: string): Promise<Blob> {
   }
 
   // ---------- Zusammenfassung ----------
-  const summary = view.summaries[0];
+  const summary = exportSummary(view, appConfig().swarm === true);
   if (summary) {
     heading('Zusammenfassung');
     font('italic', 8.5);
